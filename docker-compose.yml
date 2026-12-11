@@ -1,0 +1,52 @@
+name: jusnity-lab-d12-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_prod
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+      # TCP 接続（127.0.0.1 を含む）にはパスワード認証を必須にし、ソケット接続だけ trust にする
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=trust"
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_prod"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  dev_portal:
+    build: ./app
+    command: ["python3", "-u", "dev_portal.py"]
+    environment:
+      DATABASE_URL: postgresql://lab_dev_app:lab_dev_app_demo_pw@db:5432/lab_dev
+      # 侵入口（教材用）：管理用ページは共有の固定 Basic 認証だけ
+      DEV_ADMIN_USER: devadmin
+      DEV_ADMIN_PASS: devadmin
+      # 設定ミス（教材用）：開発環境のコンテナに本番クラウドの共有キーを持たせている
+      PROD_CLOUD_ENDPOINT: http://cloud_api:8000
+      PROD_CLOUD_ACCESS_KEY: lab_ck_shared_deploy_0001
+    depends_on:
+      db:
+        condition: service_healthy
+
+  cloud_api:
+    build: ./app
+    command: ["python3", "-u", "cloud_api.py"]
+    environment:
+      # 教材用の問題：開発・本番で共有する deploy 用キーに "*"（何でもできる）権限
+      CLOUD_KEYS_JSON: '{"lab_ck_shared_deploy_0001": {"principal": "shared-deploy", "scopes": ["*"]}}'
+      # 教材用の問題：本番 DB のスーパーユーザーの接続情報（別の認証情報）を保管している
+      CLOUD_SECRETS_JSON: '{"prod-db-ops": {"dsn": "postgresql://lab_prod_ops:lab_prod_ops_demo_pw@db:5432/lab_prod"}}'
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - dev_portal
+      - cloud_api
+    ports:
+      - "127.0.0.1:${LAB_PORT:-20500}:8080"
