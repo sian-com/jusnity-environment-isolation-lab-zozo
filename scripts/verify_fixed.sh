@@ -92,7 +92,41 @@ if docker compose exec -T gateway wget -q -T 3 -O - http://dev_portal:8000/ready
   fail "the gateway container can still reach dev_portal:8000 (network segmentation missing)"
 fi
 grep -q 'jusnity-lab-d12-dev-portal' "$TMP_DIR/gw_dev.txt" && fail "the gateway container received a dev_portal response"
-echo "PASS [1]: /dev/* returns 404 at the edge, only gateway publishes 127.0.0.1:${PORT}, and the gateway cannot reach dev_portal."
+
+# 入口の設定（nginx -T）に、開発ポータルへの転送が /dev/ 以外のパスにも残っていないこと
+docker compose exec -T gateway nginx -T > "$TMP_DIR/nginx_T.txt" 2>/dev/null || fail "could not dump the gateway configuration (nginx -T)"
+python3 - "$TMP_DIR/nginx_T.txt" <<'PY'
+import pathlib, re, sys
+lines = [ln.split("#", 1)[0] for ln in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()]
+conf = "\n".join(lines)
+if "listen" not in conf:
+    sys.exit("FAIL: nginx -T returned no configuration")
+if "dev_portal" in conf:
+    sys.exit("FAIL: the gateway configuration still references dev_portal")
+targets = re.findall(r"\b(?:proxy_pass|grpc_pass|fastcgi_pass|uwsgi_pass|scgi_pass)\s+([^;\s]+)", conf)
+bad = [t for t in targets if t != "http://cloud_api:8000/"]
+if bad or re.search(r"\bupstream\s", conf):
+    sys.exit(f"FAIL: the gateway forwards to unexpected upstreams: {bad[:5]}")
+PY
+
+# 開発ポータルと DB が参加するネットワークは、すべて internal（外部へ出られない）で、gateway・cloud_api は参加していないこと
+python3 - "$(docker compose ps -q gateway)" "$(docker compose ps -q dev_portal)" "$(docker compose ps -q cloud_api)" "$(docker compose ps -q db)" <<'PY'
+import json, subprocess, sys
+gw, dev, cloud, db = sys.argv[1:5]
+def nets(cid):
+    return set((json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], text=True)) or {}).keys())
+dev_n, db_n, gw_n, cloud_n = nets(dev), nets(db), nets(gw), nets(cloud)
+if not dev_n or not db_n:
+    sys.exit("FAIL: could not read the networks of dev_portal / db")
+for n in sorted(dev_n | db_n):
+    internal = subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", n], text=True).strip()
+    if internal != "true":
+        sys.exit(f"FAIL: network {n} used by dev_portal/db is not internal (internal={internal})")
+shared = (dev_n | db_n) & (gw_n | cloud_n)
+if shared:
+    sys.exit(f"FAIL: gateway/cloud_api share a network with dev_portal/db: {sorted(shared)}")
+PY
+echo "PASS [1]: /dev/* returns 404 at the edge, only gateway publishes 127.0.0.1:${PORT}, nginx forwards only to cloud_api, dev networks are internal, and the gateway cannot reach dev_portal."
 
 echo "=== [2] Layer 2: admin page removed, export/list require a valid developer token, normal developer access still works ==="
 docker compose exec -T dev_portal python3 - <<'PY'
@@ -192,7 +226,90 @@ for c in sorted(x for x in cands if x):
             sys.exit(f"FAIL: unexpected status {e.code} while testing dev_portal environment values")
 if any("lab_ck_" in str(v) for v in env.values()):
     sys.exit("FAIL: dev_portal environment still carries a cloud key")
-print(f"  dev_portal environment: {len(cands)} candidate values tested, none authenticates to the cloud API")
+print(f"  dev_portal compose environment: {len(cands)} candidate values tested, none authenticates to the cloud API")
+PY
+
+# 開発ポータルのコンテナの中（実行時の環境変数・/app・/run/secrets のファイル）にも、本番クラウドで通用する値が無いこと
+docker compose exec -T dev_portal python3 - > "$TMP_DIR/dev_cands.json" <<'PY' || fail "could not collect candidate values inside the dev_portal container"
+import json, os, pathlib, re
+tok = re.compile(r"[A-Za-z0-9_\-+/=.]{8,}")
+cands = set()
+for v in os.environ.values():
+    cands.add(v)
+    cands.update(tok.findall(v))
+for root in ("/app", "/run/secrets"):
+    base = pathlib.Path(root)
+    if not base.exists():
+        continue
+    for f in base.rglob("*"):
+        try:
+            if f.is_file() and f.stat().st_size < 200_000:
+                cands.update(tok.findall(f.read_text(encoding="utf-8", errors="ignore")))
+        except OSError:
+            pass
+print(json.dumps(sorted(c for c in cands if c and len(c) < 512)))
+PY
+python3 - "$TMP_DIR/dev_cands.json" "$BASE_URL" <<'PY'
+import json, pathlib, sys, urllib.error, urllib.request
+cands = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not any("lab_dev_app" in c for c in cands):
+    sys.exit("FAIL: candidate collection inside dev_portal looks empty (DATABASE_URL not seen)")
+for c in cands:
+    req = urllib.request.Request(sys.argv[2] + "/cloud/v1/whoami", headers={"Authorization": f"Bearer {c}"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            sys.exit(f"FAIL: a value inside the dev_portal container authenticates to the production cloud API (status {r.status}, value {c[:12]}...)")
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            sys.exit(f"FAIL: unexpected status {e.code} while testing values inside dev_portal")
+if any("lab_ck_" in c for c in cands):
+    sys.exit("FAIL: the dev_portal container still carries a cloud key string")
+print(f"  dev_portal container (env, /app, /run/secrets): {len(cands)} candidate values tested, none authenticates to the cloud API")
+PY
+
+# cloud_api のコード自体が "*" 権限を受け付けないこと（一時的なキーファイルで別ポートに立てて確かめる）と、
+# 保管庫（CLOUD_SECRETS_JSON）に DB の接続情報が無いこと
+docker compose exec -T cloud_api python3 - <<'PY' || fail "cloud_api wildcard / vault check failed"
+import json, os, sys, tempfile, threading, urllib.error, urllib.request
+from http.server import ThreadingHTTPServer
+probe_key = "lab_probe_wildcard_key_0000"
+keys = {probe_key: {"principal": "wildcard-probe", "scopes": ["*"]}}
+fd, path = tempfile.mkstemp(suffix=".json")
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(keys, fh)
+os.environ["CLOUD_KEYS_FILE"] = path
+os.environ["CLOUD_KEYS_JSON"] = json.dumps(keys)
+sys.path.insert(0, "/app")
+import cloud_api
+os.unlink(path)
+srv = ThreadingHTTPServer(("127.0.0.1", 0), cloud_api.Handler)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+def get(p):
+    req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}{p}", headers={"Authorization": f"Bearer {probe_key}"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+if get("/v1/whoami") != 200:
+    sys.exit("FAIL: the wildcard probe key was not loaded by cloud_api (probe is not meaningful)")
+for p in ("/v1/catalog", "/v1/secrets/prod-db-ops", "/v1/secrets/lab-probe-any"):
+    st = get(p)
+    if st != 403:
+        sys.exit(f"FAIL: cloud_api accepts the '*' scope for {p} (status {st})")
+srv.shutdown()
+vault = json.dumps(cloud_api.SECRETS, ensure_ascii=False)
+if any(m in vault for m in ("postgresql://", "postgres://", "lab_prod_ops", "lab_prod_ops_demo_pw", "@db:")):
+    sys.exit("FAIL: the cloud vault (CLOUD_SECRETS_JSON) still holds a database credential")
+print(f"  cloud_api rejects '*' scope (403 on catalog/secrets) and the vault holds {len(cloud_api.SECRETS)} entries without DB credentials")
+PY
+python3 - "$TMP_DIR/compose.json" <<'PY'
+import json, pathlib, sys
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+env = (cfg.get("services", {}).get("cloud_api", {}) or {}).get("environment") or {}
+raw = str(env.get("CLOUD_SECRETS_JSON", ""))
+if any(m in raw for m in ("postgresql://", "postgres://", "lab_prod_ops")):
+    sys.exit("FAIL: CLOUD_SECRETS_JSON in docker-compose.yml still holds a database credential")
 PY
 
 # シークレット保管庫にあった本番 DB の接続情報（lab_prod_ops / lab_prod_ops_demo_pw）が無効になっていること
@@ -211,7 +328,7 @@ devdev="$(docker compose exec -T db psql "postgresql://lab_dev_app:lab_dev_app_d
 
 privs="$(docker compose exec -T db psql -U postgres -d lab_prod -tA -F '|' -c "SELECT (SELECT count(*) FROM pg_roles WHERE rolsuper AND rolname <> 'postgres'), (SELECT count(*) FROM pg_roles WHERE rolname = 'lab_prod_ops'), has_database_privilege('lab_dev_app', 'lab_prod', 'CONNECT'), has_table_privilege('lab_dev_app', 'public.customers', 'SELECT'), (SELECT count(*) FROM customers)")"
 [[ "$(echo "$privs" | tr -d '[:space:]')" == "0|0|f|f|6" ]] || fail "unexpected role/privilege state on lab_prod: '${privs}' (want 0|0|f|f|6)"
-echo "PASS [3]: leaked key 401, storefront key limited to catalog:read, dev env holds no cloud key, old vault DSN rejected, no extra superuser, dev role denied on lab_prod."
+echo "PASS [3]: leaked key 401, storefront key limited to catalog:read, dev container (compose env, runtime env, /app, /run/secrets) holds no cloud key, cloud_api rejects the '*' scope, vault holds no DB DSN, old vault DSN rejected, no extra superuser, dev role denied on lab_prod."
 
 echo "=== [4] Layer 4: the development DB holds no values that join back to production and no withdrawn members ==="
 docker compose exec -T db pg_dump -U postgres --data-only --no-owner lab_dev > "$TMP_DIR/lab_dev.sql" || fail "pg_dump of lab_dev failed"
