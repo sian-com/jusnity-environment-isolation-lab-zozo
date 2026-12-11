@@ -1,4 +1,4 @@
--- 教材用の初期データ（main 版・意図的に脆弱）。すべて架空のデータ。
+-- 教材用の初期データ（solution 版・修正済み）。すべて架空のデータ。
 -- 1つの PostgreSQL に「本番 DB（lab_prod）」と「開発 DB（lab_dev）」を同居させた最小構成。
 -- 実在システムでは別のサーバーに分かれている想定だが、教材ではサービス数を抑えるため同居させている。
 
@@ -27,14 +27,14 @@ INSERT INTO customers (member_code, login_name, full_name, email, phone, postal_
 ('PM-100005', 'lab_user_0005', '田中 健太', 'kenta.tanaka@example.invalid', '090-0000-0055', '000-0055', '東京都サンプル区5-5-5', 'withdrawn', '2024-03-31', 2015),
 ('PM-100006', 'lab_user_0006', '伊藤 彩',   'aya.ito@example.invalid',     '090-0000-0066', '000-0066', '東京都サンプル区6-6-6', 'withdrawn', '2025-09-30', 2017);
 
--- 教材用の問題：本番 DB に、何でもできるスーパーユーザーの運用ロールがある。
--- この接続情報が「本番クラウドのシークレット保管庫」（cloud_api）にそのまま置かれている。
-CREATE ROLE lab_prod_ops LOGIN SUPERUSER PASSWORD 'lab_prod_ops_demo_pw';
+-- 層3：シークレット保管庫に置かれていたスーパーユーザーの運用ロール lab_prod_ops は作らない（無効化）。
+-- 本番 DB には、アプリ用のスーパーユーザーを置かない。
 
--- 開発環境のアプリが使うロール
-CREATE ROLE lab_dev_app LOGIN PASSWORD 'lab_dev_app_demo_pw';
--- 教材用の問題：本番データを開発 DB へ複製した作業のときに付けた本番テーブルの参照権限が、そのまま残っている
-GRANT SELECT ON customers TO lab_dev_app;
+-- 開発環境のアプリが使うロール（スーパーユーザーではない）
+CREATE ROLE lab_dev_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'lab_dev_app_demo_pw';
+-- 層3：本番 DB には PUBLIC からの接続も開発ロールからの参照も許さない（複製作業の名残の権限を残さない）
+REVOKE CONNECT ON DATABASE lab_prod FROM PUBLIC;
+REVOKE ALL ON customers FROM PUBLIC;
 
 -- =====================================================================
 -- 開発 DB（lab_dev）
@@ -54,28 +54,26 @@ INSERT INTO dev_users (handle, api_token, is_active) VALUES
 ('dev_member_02',  'tok_dev_member_02',  TRUE),
 ('dev_retired_09', 'tok_dev_retired_09', FALSE);
 
--- 過去時点の本番データを複製し、氏名・メールを伏せ字にしたもの（教材用の問題）
---  - 本番の会員コード・ログイン名・郵便番号が残っていて、本番の情報と照合すると誰か分かる
---  - 退会済みの会員の行も、そのまま残っている
+-- 層4：本番の複製ではなく、本番と照合できない架空の開発用データだけを置く
+--  - 本番の会員コード・ログイン名・郵便番号の列を持たない（開発用コード DV-xxxx だけ）
+--  - 退会済み会員の行は持たない
 CREATE TABLE dev_customers (
     dev_id            SERIAL PRIMARY KEY,
-    prod_member_code  TEXT NOT NULL,
-    login_name        TEXT NOT NULL,
+    dev_code          TEXT NOT NULL UNIQUE,
     masked_name       TEXT NOT NULL,
     masked_email      TEXT NOT NULL,
-    postal_code       TEXT NOT NULL,
-    member_status     TEXT NOT NULL,
-    withdrawn_on      DATE,
+    member_status     TEXT NOT NULL CHECK (member_status = 'active'),
     registered_year   INTEGER NOT NULL,
     favorite_category TEXT NOT NULL
 );
 
-INSERT INTO dev_customers (prod_member_code, login_name, masked_name, masked_email, postal_code, member_status, withdrawn_on, registered_year, favorite_category) VALUES
-('PM-100001', 'lab_user_0001', '＊＊ ＊＊', '****@****', '000-0011', 'active',    NULL,         2016, 'トップス'),
-('PM-100002', 'lab_user_0002', '＊＊ ＊＊', '****@****', '000-0022', 'active',    NULL,         2018, 'シューズ'),
-('PM-100003', 'lab_user_0003', '＊＊ ＊＊', '****@****', '000-0033', 'active',    NULL,         2019, 'バッグ'),
-('PM-100004', 'lab_user_0004', '＊＊ ＊＊', '****@****', '000-0044', 'active',    NULL,         2021, 'トップス'),
-('PM-100005', 'lab_user_0005', '＊＊ ＊＊', '****@****', '000-0055', 'withdrawn', '2024-03-31', 2015, 'アウター'),
-('PM-100006', 'lab_user_0006', '＊＊ ＊＊', '****@****', '000-0066', 'withdrawn', '2025-09-30', 2017, 'シューズ');
+INSERT INTO dev_customers (dev_code, masked_name, masked_email, member_status, registered_year, favorite_category) VALUES
+('DV-0001', '開発 用一', 'dev0001@dev.example.invalid', 'active', 2020, 'トップス'),
+('DV-0002', '開発 用二', 'dev0002@dev.example.invalid', 'active', 2020, 'シューズ'),
+('DV-0003', '開発 用三', 'dev0003@dev.example.invalid', 'active', 2020, 'バッグ'),
+('DV-0004', '開発 用四', 'dev0004@dev.example.invalid', 'active', 2020, 'アウター');
 
+-- 層3：開発 DB も PUBLIC からの接続を閉じ、開発ロールにだけ必要な参照権を付ける
+REVOKE CONNECT ON DATABASE lab_dev FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_dev TO lab_dev_app;
 GRANT SELECT ON dev_users, dev_customers TO lab_dev_app;

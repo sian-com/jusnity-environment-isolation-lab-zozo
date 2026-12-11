@@ -1,0 +1,3 @@
+{
+  "lab_ck_storefront_0002": {"principal": "storefront-app", "scopes": ["catalog:read"]}
+}

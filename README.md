@@ -19,8 +19,8 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱な構成のみ** ＋ 再現スクリプト `scripts/reproduce.sh` | 問題の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `main` | **脆弱な構成のみ** ＋ 再現スクリプト `scripts/reproduce.sh` | 問題の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
+| `solution`（現在） | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
 
 ## 構成図（`main` ブランチ）
 
@@ -46,6 +46,29 @@
 ```
 
 攻撃の流れ（`scripts/reproduce.sh` で再現）：外部の入口 → 開発ポータル（認証なしの書き出し API で開発 DB を取得／固定 Basic 認証の管理用ページで本番クラウドのキーを取得）→ 本番クラウドの管理 API（"*" 権限でシークレット保管庫から本番 DB の別の認証情報を取得）→ 本番 DB（スーパーユーザーで顧客表を閲覧）。
+
+## `solution` ブランチでの修正内容（答え）
+
+```text
+[ホスト 127.0.0.1:20500]
+   ▼
+[gateway (nginx)] ── edge ネットワーク ──▶ [cloud_api]  キーは secrets ファイルから読む／"*" 権限なし
+   ・/dev/ は入口で 404                                   ・漏れた共有キーは無効化、storefront キーは catalog:read だけ
+                                                          ・保管庫から本番 DB の接続情報を削除
+[dev_portal] ── devnet（internal: true。gateway は不参加）── [db]
+   ・/admin/* 削除、export・一覧は有効な開発者トークン必須   ・SUPERUSER の lab_prod_ops を作らない
+   ・本番クラウドのキーを持たない                           ・lab_dev_app は lab_prod に CONNECT 不可
+                                                          ・lab_dev は架空の DV-xxxx 4件だけ（退会者・本番の照合キーなし）
+```
+
+| 層 | 修正したファイル | 修正内容 | `scripts/verify_fixed.sh` の検査 |
+|---|---|---|---|
+| 1. 外部経路 | `gateway/nginx.conf`、`docker-compose.yml` | `/dev/` の転送を削除して 404、開発ポータルと DB を `internal: true` の `devnet` にだけ置く | 入口の `/dev/*` が 404、ホスト公開ポートは gateway の `127.0.0.1:20500` だけ、gateway コンテナから `dev_portal:8000` に届かない |
+| 2. 侵入口 | `app/dev_portal.py` | 管理用ページ削除、書き出し API にも開発者トークン必須、返す列を限定 | 固定 Basic 認証・トークンなし・無効トークン・退職者トークンがすべて拒否され、有効トークンでは 4件が返る |
+| 3. 認証情報・権限 | `app/cloud_api.py`、`docker-compose.yml`、`cloud_secrets/cloud_keys.json`、`db/init.sql` | 共有キー無効化、用途別キー＋完全一致の権限、開発側から本番キーを削除、保管庫の DB 接続情報削除、SUPERUSER ロール廃止、開発ロールの本番接続を禁止 | 漏れたキーが 401、storefront キーは catalog だけ 200・保管庫は 403、開発ポータルの環境変数がクラウドで通用しない、旧 DSN がログイン不可、開発ロールが `lab_prod` に接続不可 |
+| 4. 開発データ | `db/init.sql` | 本番の複製をやめ、照合できない架空の開発用データ 4件に置き換え、退会者の行を持たない | `lab_dev` の全データに本番の会員コード・ログイン名・氏名・連絡先・郵便番号・退会日・`withdrawn` が1つも無い |
+
+> `cloud_secrets/cloud_keys.json` のキーは教材用のデモ値です。実運用ではキーをリポジトリに置かず、シークレット管理サービスなどで管理し、定期的に入れ替えてください。
 
 ## 公式発表の事実と教材用に創作した実装の境界
 

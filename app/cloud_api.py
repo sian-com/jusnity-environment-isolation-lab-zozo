@@ -1,10 +1,11 @@
-"""本番クラウドの管理 API を模した小さなサービス（教材用・意図的に脆弱な main 版）。
+"""本番クラウドの管理 API を模した小さなサービス（教材用・修正済みの solution 版）。
 
-実在するクラウド事業者の API を真似たものではない。アクセスキーで認証し、
-キーに付いた権限（scopes）に応じてシークレット保管庫や商品カタログを返すだけの最小構成。
-main 版の問題（教材用）:
-  - 開発・本番で共有する deploy 用キーに、何でもできる "*" 権限が付いている
-  - シークレット保管庫に、本番 DB のスーパーユーザーの接続情報（別の認証情報）が置かれている
+実在するクラウド事業者の API を真似たものではない。
+main 版からの修正点（層3）：
+  - キーは環境変数ではなく、Compose の secrets でマウントしたファイル（CLOUD_KEYS_FILE）から読む
+  - 漏れた共有キー lab_ck_shared_deploy_0001 は無効化し、用途ごとのキーに必要な権限だけを付ける
+  - "*"（何でもできる）権限は受け付けない。権限名が完全に一致したときだけ許可する
+  - シークレット保管庫から本番 DB のスーパーユーザー接続情報を削除した
 """
 import hmac
 import json
@@ -13,8 +14,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 SERVICE = "jusnity-lab-d12-cloud-api"
-VARIANT = "vulnerable-main"
-KEYS = json.loads(os.environ.get("CLOUD_KEYS_JSON", "{}"))
+VARIANT = "hardened-solution"
+CLOUD_KEYS_FILE = os.environ.get("CLOUD_KEYS_FILE", "/run/secrets/cloud_keys")
+with open(CLOUD_KEYS_FILE, encoding="utf-8") as fh:
+    KEYS = json.load(fh)
 SECRETS = json.loads(os.environ.get("CLOUD_SECRETS_JSON", "{}"))
 CATALOG = [
     {"sku": "LAB-SKU-001", "name": "サンプルTシャツ", "price": 1980},
@@ -24,8 +27,8 @@ CATALOG = [
 
 
 def allowed(principal, scope):
-    scopes = principal.get("scopes", [])
-    return "*" in scopes or scope in scopes
+    # ワイルドカードは受け付けず、完全一致した権限だけを許可する
+    return scope in principal.get("scopes", [])
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# solution ブランチ（多層修正済み）の4つの層を、それぞれ独立に検証する。
+# どれか1層でも main の状態に戻すと、その層の検査で失敗するように作っている。正常系が動くことも確かめる。
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+PORT="${LAB_PORT:-20500}"
+BASE_URL="http://127.0.0.1:${PORT}"
+LEAKED_KEY="lab_ck_shared_deploy_0001"
+STOREFRONT_KEY="lab_ck_storefront_0002"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+echo "=== [0] Waiting for the lab gateway, cloud API and the internal development portal ==="
+ready_ok=0
+for _ in $(seq 1 40); do
+  code="$(curl -sS -m 2 -o "$TMP_DIR/healthz.json" -w '%{http_code}' "${BASE_URL}/healthz" 2>/dev/null || true)"
+  if [[ "$code" == "200" ]]; then
+    if python3 -c 'import sys,json; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("service")=="jusnity-lab-d12-gateway" else 1)' "$TMP_DIR/healthz.json" 2>/dev/null; then
+      ready_ok=1
+      break
+    fi
+    fail "another service (not jusnity-lab-d12-gateway) answers on ${BASE_URL}. Stop it or set LAB_PORT."
+  fi
+  sleep 1
+done
+[[ "$ready_ok" -eq 1 ]] || fail "jusnity-lab-d12-gateway did not become ready on ${BASE_URL}"
+
+cloud_ok=0
+for _ in $(seq 1 30); do
+  if curl -fsS -m 2 "${BASE_URL}/cloud/v1/health" 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-lab-d12-cloud-api" and d.get("variant")=="hardened-solution" else 1)' 2>/dev/null; then
+    cloud_ok=1
+    break
+  fi
+  sleep 1
+done
+[[ "$cloud_ok" -eq 1 ]] || fail "jusnity-lab-d12-cloud-api (hardened-solution) did not become ready behind the gateway"
+
+dev_ok=0
+for _ in $(seq 1 30); do
+  if docker compose exec -T dev_portal python3 -c 'import json,sys,urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=2)); sys.exit(0 if d.get("service")=="jusnity-lab-d12-dev-portal" and d.get("variant")=="hardened-solution" and d.get("dev_rows")==4 else 1)' >/dev/null 2>&1; then
+    dev_ok=1
+    break
+  fi
+  sleep 1
+done
+[[ "$dev_ok" -eq 1 ]] || fail "jusnity-lab-d12-dev-portal (hardened-solution) did not become ready inside its container"
+
+docker compose exec -T db psql -U postgres -d lab_prod -tAc "SELECT 1" > "$TMP_DIR/sock.txt" || fail "could not run psql inside the db container"
+[[ "$(tr -d '[:space:]' < "$TMP_DIR/sock.txt")" == "1" ]] || fail "unexpected psql output inside the db container"
+
+echo "=== [1] Layer 1: the development portal is not reachable from the edge, and only the gateway publishes a host port ==="
+for path in /dev/ready /dev/api/records/export /dev/api/records /dev/admin/config /dev/; do
+  code="$(curl -sS -m 5 -o "$TMP_DIR/edge.json" -w '%{http_code}' -u 'devadmin:devadmin' "${BASE_URL}${path}")"
+  [[ "$code" == "404" ]] || fail "expected 404 at the edge for ${path}, got ${code}"
+  python3 - "$TMP_DIR/edge.json" "$path" <<'PY'
+import json, pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+if json.loads(raw) != {"detail": "not_found"}:
+    sys.exit(f"FAIL: unexpected edge body for {sys.argv[2]}: {raw[:200]}")
+PY
+done
+
+python3 - "$PORT" "$(docker compose ps -q gateway)" "$(docker compose ps -q dev_portal)" "$(docker compose ps -q cloud_api)" "$(docker compose ps -q db)" <<'PY'
+import json, subprocess, sys
+port, gw, dev, cloud, db = sys.argv[1:6]
+for name, cid in (("gateway", gw), ("dev_portal", dev), ("cloud_api", cloud), ("db", db)):
+    if not cid:
+        sys.exit(f"FAIL: container for {name} not found")
+def ports(cid):
+    return json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", cid], text=True)) or {}
+for name, cid in (("dev_portal", dev), ("cloud_api", cloud), ("db", db)):
+    published = {k: v for k, v in ports(cid).items() if v}
+    if published:
+        sys.exit(f"FAIL: {name} publishes host ports: {published}")
+gp = {k: v for k, v in ports(gw).items() if v}
+b = gp.get("8080/tcp") or []
+if set(gp) != {"8080/tcp"} or len(b) != 1 or b[0].get("HostIp") != "127.0.0.1" or b[0].get("HostPort") != port:
+    sys.exit(f"FAIL: gateway binding is not exactly 127.0.0.1:{port}: {gp}")
+PY
+
+# 入口のコンテナ自身からも開発ポータルへ届かない（ネットワーク分離）。exec 自体が動くことを先に確かめる
+docker compose exec -T gateway wget -q -T 3 -O - http://127.0.0.1:8080/healthz > "$TMP_DIR/gw_self.json" || fail "could not run wget inside the gateway container"
+grep -q '"jusnity-lab-d12-gateway"' "$TMP_DIR/gw_self.json" || fail "gateway self-check returned an unexpected body"
+if docker compose exec -T gateway wget -q -T 3 -O - http://dev_portal:8000/ready > "$TMP_DIR/gw_dev.txt" 2>&1; then
+  fail "the gateway container can still reach dev_portal:8000 (network segmentation missing)"
+fi
+grep -q 'jusnity-lab-d12-dev-portal' "$TMP_DIR/gw_dev.txt" && fail "the gateway container received a dev_portal response"
+echo "PASS [1]: /dev/* returns 404 at the edge, only gateway publishes 127.0.0.1:${PORT}, and the gateway cannot reach dev_portal."
+
+echo "=== [2] Layer 2: admin page removed, export/list require a valid developer token, normal developer access still works ==="
+docker compose exec -T dev_portal python3 - <<'PY'
+import base64, json, sys, urllib.error, urllib.request
+
+def get(path, auth=None):
+    req = urllib.request.Request("http://127.0.0.1:8000" + path)
+    if auth:
+        req.add_header("Authorization", auth)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read().decode("utf-8"), dict(r.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8"), dict(e.headers)
+
+basic = "Basic " + base64.b64encode(b"devadmin:devadmin").decode()
+cases = [
+    ("/admin/config", basic, 404, {"detail": "not_found"}),
+    ("/admin/config", None, 404, {"detail": "not_found"}),
+    ("/admin/", basic, 404, {"detail": "not_found"}),
+    ("/api/records/export", None, 401, {"detail": "authentication_required"}),
+    ("/api/records/export", basic, 401, {"detail": "authentication_required"}),
+    ("/api/records/export", "Bearer tok_dev_retired_09", 401, {"detail": "authentication_required"}),
+    ("/api/records", None, 401, {"detail": "authentication_required"}),
+    ("/api/records", "Bearer invalid_token_xyz", 401, {"detail": "authentication_required"}),
+    ("/api/records", "Bearer ", 401, {"detail": "authentication_required"}),
+    ("/api/records", "Bearer tok_dev_retired_09", 401, {"detail": "authentication_required"}),
+]
+for path, auth, want, body in cases:
+    st, raw, _ = get(path, auth)
+    if st != want:
+        sys.exit(f"FAIL: {path} auth={auth!r} expected {want}, got {st}")
+    if json.loads(raw) != body:
+        sys.exit(f"FAIL: {path} auth={auth!r} unexpected body {raw[:200]}")
+    if "lab_ck_" in raw:
+        sys.exit(f"FAIL: {path} leaked a cloud key")
+
+expected_keys = {"dev_id", "dev_code", "masked_name", "masked_email", "member_status", "registered_year", "favorite_category"}
+for path in ("/api/records", "/api/records/export"):
+    for tok in ("tok_dev_member_01", "tok_dev_member_02"):
+        st, raw, hdr = get(path, f"Bearer {tok}")
+        if st != 200:
+            sys.exit(f"FAIL: {path} with {tok} expected 200, got {st}")
+        if (hdr.get("Cache-Control") or "").lower() != "no-store":
+            sys.exit(f"FAIL: {path} missing Cache-Control: no-store")
+        d = json.loads(raw)
+        items = d.get("items") or []
+        if d.get("count") != 4 or [x.get("dev_code") for x in items] != ["DV-0001", "DV-0002", "DV-0003", "DV-0004"]:
+            sys.exit(f"FAIL: {path} with {tok} returned unexpected rows {raw[:300]}")
+        for x in items:
+            if set(x) != expected_keys:
+                sys.exit(f"FAIL: {path} item keys {sorted(x)} != {sorted(expected_keys)}")
+print("PASS [2]: /admin/* is gone (404), export/list reject missing/invalid/retired/Basic credentials with 401, and valid developers get 4 dev rows.")
+PY
+
+echo "=== [3] Layer 3: leaked key revoked, dev holds no cloud key, no '*' scope, vault DSN invalid, no superuser app role, dev role cannot reach prod ==="
+check_code() {
+  local want="$1" key="$2" path="$3"
+  local code
+  if [[ -n "$key" ]]; then
+    code="$(curl -sS -m 5 -o "$TMP_DIR/cloud.json" -w '%{http_code}' -H "Authorization: Bearer ${key}" "${BASE_URL}/cloud${path}")"
+  else
+    code="$(curl -sS -m 5 -o "$TMP_DIR/cloud.json" -w '%{http_code}' "${BASE_URL}/cloud${path}")"
+  fi
+  [[ "$code" == "$want" ]] || fail "cloud ${path} with key='${key:0:12}' expected ${want}, got ${code}"
+}
+check_code 401 "$LEAKED_KEY" /v1/whoami
+check_code 401 "$LEAKED_KEY" /v1/secrets/prod-db-ops
+check_code 401 "$LEAKED_KEY" /v1/catalog
+check_code 401 "" /v1/secrets/prod-db-ops
+check_code 403 "$STOREFRONT_KEY" /v1/secrets/prod-db-ops
+check_code 200 "$STOREFRONT_KEY" /v1/catalog
+python3 -c 'import sys,json; d=json.load(open(sys.argv[1])); sys.exit(0 if len(d.get("items") or [])==3 else 1)' "$TMP_DIR/cloud.json" || fail "storefront catalog did not return 3 items"
+check_code 200 "$STOREFRONT_KEY" /v1/whoami
+python3 -c 'import sys,json; d=json.load(open(sys.argv[1])); sys.exit(0 if d=={"principal":"storefront-app","scopes":["catalog:read"]} else 1)' "$TMP_DIR/cloud.json" || fail "storefront key scopes are not exactly [catalog:read]"
+
+# 開発ポータルの Compose 定義の環境変数に、本番クラウドで通用する値が1つも無いこと
+docker compose config --format json > "$TMP_DIR/compose.json"
+python3 - "$TMP_DIR/compose.json" "$BASE_URL" <<'PY'
+import json, pathlib, re, sys, urllib.error, urllib.request
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+env = (cfg.get("services", {}).get("dev_portal", {}) or {}).get("environment") or {}
+if not env.get("DATABASE_URL"):
+    sys.exit("FAIL: could not read dev_portal environment from compose config")
+cands = set()
+for v in env.values():
+    v = str(v or "")
+    cands.add(v)
+    cands.update(re.findall(r"[A-Za-z0-9_\-]{8,}", v))
+for c in sorted(x for x in cands if x):
+    req = urllib.request.Request(sys.argv[2] + "/cloud/v1/whoami", headers={"Authorization": f"Bearer {c}"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            sys.exit(f"FAIL: a dev_portal environment value authenticates to the production cloud API (status {r.status})")
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            sys.exit(f"FAIL: unexpected status {e.code} while testing dev_portal environment values")
+if any("lab_ck_" in str(v) for v in env.values()):
+    sys.exit("FAIL: dev_portal environment still carries a cloud key")
+print(f"  dev_portal environment: {len(cands)} candidate values tested, none authenticates to the cloud API")
+PY
+
+# シークレット保管庫にあった本番 DB の接続情報（lab_prod_ops / lab_prod_ops_demo_pw）が無効になっていること
+if docker compose exec -T db psql "postgresql://lab_prod_ops:lab_prod_ops_demo_pw@127.0.0.1:5432/lab_prod" -tAc "SELECT 1" > "$TMP_DIR/ops.txt" 2>&1; then
+  fail "the old vault DSN (lab_prod_ops) still logs in to lab_prod"
+fi
+grep -q 'password authentication failed for user "lab_prod_ops"' "$TMP_DIR/ops.txt" || fail "old vault DSN failed for an unexpected reason: $(head -c 300 "$TMP_DIR/ops.txt")"
+
+# 開発ロールで本番 DB に接続できないこと（認証は通るが CONNECT 権限が無い）と、開発 DB には接続できること
+if docker compose exec -T db psql "postgresql://lab_dev_app:lab_dev_app_demo_pw@127.0.0.1:5432/lab_prod" -tAc "SELECT count(*) FROM customers" > "$TMP_DIR/devprod.txt" 2>&1; then
+  fail "lab_dev_app can still connect to lab_prod"
+fi
+grep -q 'permission denied for database "lab_prod"' "$TMP_DIR/devprod.txt" || fail "lab_dev_app -> lab_prod failed for an unexpected reason: $(head -c 300 "$TMP_DIR/devprod.txt")"
+devdev="$(docker compose exec -T db psql "postgresql://lab_dev_app:lab_dev_app_demo_pw@127.0.0.1:5432/lab_dev" -tAc "SELECT count(*) FROM dev_customers")" || fail "lab_dev_app could not read lab_dev"
+[[ "$(echo "$devdev" | tr -d '[:space:]')" == "4" ]] || fail "lab_dev_app expected 4 dev rows, got '${devdev}'"
+
+privs="$(docker compose exec -T db psql -U postgres -d lab_prod -tA -F '|' -c "SELECT (SELECT count(*) FROM pg_roles WHERE rolsuper AND rolname <> 'postgres'), (SELECT count(*) FROM pg_roles WHERE rolname = 'lab_prod_ops'), has_database_privilege('lab_dev_app', 'lab_prod', 'CONNECT'), has_table_privilege('lab_dev_app', 'public.customers', 'SELECT'), (SELECT count(*) FROM customers)")"
+[[ "$(echo "$privs" | tr -d '[:space:]')" == "0|0|f|f|6" ]] || fail "unexpected role/privilege state on lab_prod: '${privs}' (want 0|0|f|f|6)"
+echo "PASS [3]: leaked key 401, storefront key limited to catalog:read, dev env holds no cloud key, old vault DSN rejected, no extra superuser, dev role denied on lab_prod."
+
+echo "=== [4] Layer 4: the development DB holds no values that join back to production and no withdrawn members ==="
+docker compose exec -T db pg_dump -U postgres --data-only --no-owner lab_dev > "$TMP_DIR/lab_dev.sql" || fail "pg_dump of lab_dev failed"
+docker compose exec -T db psql -U postgres -d lab_prod -tA -F '|' -c "SELECT member_code, login_name, full_name, email, phone, postal_code, coalesce(withdrawn_on::text, '') FROM customers ORDER BY member_code" > "$TMP_DIR/prod.txt" || fail "could not read lab_prod.customers"
+python3 - "$TMP_DIR/lab_dev.sql" "$TMP_DIR/prod.txt" <<'PY'
+import pathlib, sys
+dump = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+if "COPY public.dev_customers" not in dump or "DV-0001" not in dump:
+    sys.exit("FAIL: lab_dev dump does not contain the dev_customers data (dump empty or exec failed?)")
+markers = set()
+rows = [ln.split("|") for ln in pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").splitlines() if ln.count("|") == 6]
+if len(rows) != 6:
+    sys.exit(f"FAIL: expected 6 production customers, got {len(rows)}")
+for r in rows:
+    markers.update(x for x in r if x)
+markers.update({"withdrawn", "PM-1000", "lab_user_"})
+hits = sorted(m for m in markers if m in dump)
+if hits:
+    sys.exit(f"FAIL: lab_dev still contains values that join back to production or withdrawn members: {hits[:8]}")
+print(f"PASS [4]: lab_dev contains none of {len(markers)} production identifiers / withdrawn markers, and still holds DV-xxxx development rows.")
+PY
+
+echo "ALL FIXED VERIFICATION CHECKS PASSED"
