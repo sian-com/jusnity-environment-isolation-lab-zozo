@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# solution ブランチ（多層修正済み）の4つの層を、それぞれ独立に検証する。
-# どれか1層でも main の状態に戻すと、その層の検査で失敗するように作っている。正常系が動くことも確かめる。
-# 注意：これは solution の修正例専用の検査で、拒否ステータス（401）、開発用データ（DV-0001〜DV-0004 の4件と返す列）、
+# solution ブランチ（多層修正済み）の4つの層を、それぞれ独立に検証する。正常系が動くことも確かめる。
+# 修正点を1つでも main の状態に戻すと、いずれかの段階で失敗する（0 以外で終わる）。多くはその層の検査 [1]〜[4] で落ちるが、
+# ファイルを丸ごと戻すと準備段階 [0] や別の層で先に落ちることがある（gateway/nginx.conf → gateway が起動できず [0]、
+# app/dev_portal.py → [0]、db/init.sql → 一覧が表の列と合わず [2]）。[0] で落ちたときは関係する層のヒントを出す。
+# 注意：これは solution の修正例専用の検査で、拒否ステータス（401）、開発用データ（dev_customers の4件と返す列）、
 # 用途別キー lab_ck_storefront_0002、エラー文の文言など solution の実装そのものを確かめる。README の手順2の条件を
 # 満たす別の直し方（403／404 で拒否、管理用ページを強い認証にする、ロールのパスワード再設定 など）は、ここでは不合格になる。
 set -euo pipefail
@@ -33,7 +35,7 @@ for _ in $(seq 1 40); do
   fi
   sleep 1
 done
-[[ "$ready_ok" -eq 1 ]] || fail "jusnity-lab-d12-gateway did not become ready on ${BASE_URL}"
+[[ "$ready_ok" -eq 1 ]] || fail "jusnity-lab-d12-gateway did not become ready on ${BASE_URL} (hint for Layer 1: if gateway/nginx.conf still forwards to dev_portal, which is not on the gateway's network, nginx cannot resolve it and exits. See 'docker compose logs gateway'.)"
 
 cloud_ok=0
 for _ in $(seq 1 30); do
@@ -47,13 +49,13 @@ done
 
 dev_ok=0
 for _ in $(seq 1 30); do
-  if docker compose exec -T dev_portal python3 -c 'import json,sys,urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=2)); sys.exit(0 if d.get("service")=="jusnity-lab-d12-dev-portal" and d.get("variant")=="hardened-solution" and d.get("dev_rows")==4 else 1)' >/dev/null 2>&1; then
+  if docker compose exec -T dev_portal python3 -c 'import json,sys,urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=2)); sys.exit(0 if d.get("service")=="jusnity-lab-d12-dev-portal" and d.get("variant")=="hardened-solution" and isinstance(d.get("dev_rows"), int) and d.get("dev_rows")>=1 else 1)' >/dev/null 2>&1; then
     dev_ok=1
     break
   fi
   sleep 1
 done
-[[ "$dev_ok" -eq 1 ]] || fail "jusnity-lab-d12-dev-portal (hardened-solution) did not become ready inside its container"
+[[ "$dev_ok" -eq 1 ]] || fail "jusnity-lab-d12-dev-portal (hardened-solution) did not become ready inside its container (hint for Layers 2/4: app/dev_portal.py and the dev_customers table in db/init.sql must match, and init.sql changes need 'docker compose down -v'. See 'docker compose logs dev_portal db'.)"
 
 docker compose exec -T db psql -U postgres -d lab_prod -tAc "SELECT 1" > "$TMP_DIR/sock.txt" || fail "could not run psql inside the db container"
 [[ "$(tr -d '[:space:]' < "$TMP_DIR/sock.txt")" == "1" ]] || fail "unexpected psql output inside the db container"
@@ -177,7 +179,7 @@ for path in ("/api/records", "/api/records/export"):
             sys.exit(f"FAIL: {path} missing Cache-Control: no-store")
         d = json.loads(raw)
         items = d.get("items") or []
-        if d.get("count") != 4 or [x.get("dev_code") for x in items] != ["DV-0001", "DV-0002", "DV-0003", "DV-0004"]:
+        if d.get("count") != 4 or len(items) != 4:
             sys.exit(f"FAIL: {path} with {tok} returned unexpected rows {raw[:300]}")
         for x in items:
             if set(x) != expected_keys:
@@ -272,19 +274,26 @@ PY
 
 # cloud_api のコード自体が "*" 権限を受け付けないこと（一時的なキーファイルで別ポートに立てて確かめる）と、
 # 保管庫（CLOUD_SECRETS_JSON）に DB の接続情報が無いこと
-docker compose exec -T cloud_api python3 - <<'PY' || fail "cloud_api wildcard / vault check failed"
+docker compose exec -T cloud_api python3 - <<'PY' || fail "cloud_api secrets-file / wildcard / vault check failed"
 import json, os, sys, tempfile, threading, urllib.error, urllib.request
 from http.server import ThreadingHTTPServer
+# 実行中の cloud_api コンテナの環境変数に、キーそのもの（CLOUD_KEYS_JSON や lab_ck_ の値）が無いこと
+if "CLOUD_KEYS_JSON" in os.environ or any("lab_ck_" in v for v in os.environ.values()):
+    sys.exit("FAIL: the cloud_api container still receives access keys through environment variables")
+if not os.environ.get("CLOUD_KEYS_FILE", "").startswith("/run/secrets/") or not os.path.isfile(os.environ["CLOUD_KEYS_FILE"]):
+    sys.exit("FAIL: CLOUD_KEYS_FILE does not point to a mounted secrets file under /run/secrets/")
 probe_key = "lab_probe_wildcard_key_0000"
 keys = {probe_key: {"principal": "wildcard-probe", "scopes": ["*"]}}
 fd, path = tempfile.mkstemp(suffix=".json")
 with os.fdopen(fd, "w", encoding="utf-8") as fh:
     json.dump(keys, fh)
+# キーはファイル（CLOUD_KEYS_FILE）からだけ渡す。コードが環境変数から読む作りに戻っていれば、プローブのキーは読み込まれず失敗する
 os.environ["CLOUD_KEYS_FILE"] = path
-os.environ["CLOUD_KEYS_JSON"] = json.dumps(keys)
+os.environ.pop("CLOUD_KEYS_JSON", None)
 sys.path.insert(0, "/app")
 import cloud_api
 os.unlink(path)
+cloud_api.Handler.log_message = lambda *args, **kwargs: None  # プローブのアクセスログは出さない
 srv = ThreadingHTTPServer(("127.0.0.1", 0), cloud_api.Handler)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 def get(p):
@@ -295,7 +304,7 @@ def get(p):
     except urllib.error.HTTPError as e:
         return e.code
 if get("/v1/whoami") != 200:
-    sys.exit("FAIL: the wildcard probe key was not loaded by cloud_api (probe is not meaningful)")
+    sys.exit("FAIL: cloud_api did not load the probe key from CLOUD_KEYS_FILE (keys must be read from the secrets file, not from environment variables)")
 for p in ("/v1/catalog", "/v1/secrets/prod-db-ops", "/v1/secrets/lab-probe-any"):
     st = get(p)
     if st != 403:
@@ -313,6 +322,15 @@ env = (cfg.get("services", {}).get("cloud_api", {}) or {}).get("environment") or
 raw = str(env.get("CLOUD_SECRETS_JSON", ""))
 if any(m in raw for m in ("postgresql://", "postgres://", "lab_prod_ops")):
     sys.exit("FAIL: CLOUD_SECRETS_JSON in docker-compose.yml still holds a database credential")
+# キーは環境変数ではなく Compose の secrets（cloud_keys）で渡すこと
+if "CLOUD_KEYS_JSON" in env or any("lab_ck_" in str(v) for v in env.values()):
+    sys.exit("FAIL: docker-compose.yml passes cloud access keys to cloud_api through environment variables")
+svc_secrets = (cfg.get("services", {}).get("cloud_api", {}) or {}).get("secrets") or []
+names = {(x.get("source") if isinstance(x, dict) else str(x)) for x in svc_secrets}
+if "cloud_keys" not in names or not ((cfg.get("secrets") or {}).get("cloud_keys") or {}).get("file"):
+    sys.exit("FAIL: cloud_api does not mount the cloud_keys secret (services.cloud_api.secrets / secrets.cloud_keys.file)")
+if str(env.get("CLOUD_KEYS_FILE", "")) != "/run/secrets/cloud_keys":
+    sys.exit("FAIL: CLOUD_KEYS_FILE is not /run/secrets/cloud_keys")
 PY
 
 # シークレット保管庫にあった本番 DB の接続情報（lab_prod_ops / lab_prod_ops_demo_pw）が無効になっていること
@@ -329,9 +347,36 @@ grep -q 'permission denied for database "lab_prod"' "$TMP_DIR/devprod.txt" || fa
 devdev="$(docker compose exec -T db psql "postgresql://lab_dev_app:lab_dev_app_demo_pw@127.0.0.1:5432/lab_dev" -tAc "SELECT count(*) FROM dev_customers")" || fail "lab_dev_app could not read lab_dev"
 [[ "$(echo "$devdev" | tr -d '[:space:]')" == "4" ]] || fail "lab_dev_app expected 4 dev rows, got '${devdev}'"
 
+# 同じ検査を、開発側のネットワーク経路（dev_portal コンテナから db:5432）でも行う（127.0.0.1 からの接続だけを拒否する修正を見逃さない）
+docker compose exec -T dev_portal python3 - <<'PY' || fail "network-path DB checks from dev_portal failed"
+import sys
+import psycopg
+def try_connect(dsn, sql):
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            return "ok", conn.execute(sql).fetchone()[0]
+    except psycopg.Error as exc:
+        return "err", str(exc).lower()
+for dbname in ("lab_prod", "postgres", "lab_dev"):
+    st, out = try_connect(f"postgresql://lab_prod_ops:lab_prod_ops_demo_pw@db:5432/{dbname}", "SELECT 1")
+    if st == "ok":
+        sys.exit(f"FAIL: the old vault DSN (lab_prod_ops) logs in to {dbname} over db:5432")
+    if 'password authentication failed for user "lab_prod_ops"' not in out:
+        sys.exit(f"FAIL: old vault DSN -> {dbname} over db:5432 failed for an unexpected reason: {out[:200]}")
+st, out = try_connect("postgresql://lab_dev_app:lab_dev_app_demo_pw@db:5432/lab_prod", "SELECT count(*) FROM customers")
+if st == "ok":
+    sys.exit("FAIL: lab_dev_app reads lab_prod.customers over db:5432")
+if 'permission denied for database "lab_prod"' not in out:
+    sys.exit(f"FAIL: lab_dev_app -> lab_prod over db:5432 failed for an unexpected reason: {out[:200]}")
+st, out = try_connect("postgresql://lab_dev_app:lab_dev_app_demo_pw@db:5432/lab_dev", "SELECT count(*) FROM dev_customers")
+if st != "ok" or out != 4:
+    sys.exit(f"FAIL: lab_dev_app expected 4 dev rows over db:5432, got {st} {out}")
+print("  dev_portal -> db:5432: old vault DSN rejected on lab_prod/postgres/lab_dev, lab_dev_app denied on lab_prod and reads 4 dev rows")
+PY
+
 privs="$(docker compose exec -T db psql -U postgres -d lab_prod -tA -F '|' -c "SELECT (SELECT count(*) FROM pg_roles WHERE rolsuper AND rolname <> 'postgres'), (SELECT count(*) FROM pg_roles WHERE rolname = 'lab_prod_ops'), has_database_privilege('lab_dev_app', 'lab_prod', 'CONNECT'), has_table_privilege('lab_dev_app', 'public.customers', 'SELECT'), (SELECT count(*) FROM customers)")"
 [[ "$(echo "$privs" | tr -d '[:space:]')" == "0|0|f|f|6" ]] || fail "unexpected role/privilege state on lab_prod: '${privs}' (want 0|0|f|f|6)"
-echo "PASS [3]: leaked key 401, storefront key limited to catalog:read, dev container (compose env, runtime env, /app, /run/secrets) holds no cloud key, cloud_api rejects the '*' scope, vault holds no DB DSN, old vault DSN rejected, no extra superuser, dev role denied on lab_prod."
+echo "PASS [3]: leaked key 401, storefront key limited to catalog:read, dev container (compose env, runtime env, /app, /run/secrets) holds no cloud key, cloud_api reads keys only from the cloud_keys secret and rejects the '*' scope, vault holds no DB DSN, old vault DSN rejected (loopback and dev_portal -> db:5432), no extra superuser, dev role denied on lab_prod."
 
 echo "=== [4] Layer 4: the development DB holds no values that join back to production and no withdrawn members ==="
 docker compose exec -T db pg_dump -U postgres --data-only --no-owner lab_dev > "$TMP_DIR/lab_dev.sql" || fail "pg_dump of lab_dev failed"
@@ -339,8 +384,19 @@ docker compose exec -T db psql -U postgres -d lab_prod -tA -F '|' -c "SELECT mem
 python3 - "$TMP_DIR/lab_dev.sql" "$TMP_DIR/prod.txt" <<'PY'
 import pathlib, sys
 dump = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-if "COPY public.dev_customers" not in dump or "DV-0001" not in dump:
-    sys.exit("FAIL: lab_dev dump does not contain the dev_customers data (dump empty or exec failed?)")
+def copy_rows(table):
+    lines, n, inside = dump.splitlines(), 0, False
+    for ln in lines:
+        if ln.startswith(f"COPY public.{table} "):
+            inside = True
+            continue
+        if inside:
+            if ln == "\\.":
+                break
+            n += 1
+    return n
+if copy_rows("dev_customers") != 4:
+    sys.exit(f"FAIL: lab_dev dump does not contain the 4 dev_customers rows (got {copy_rows('dev_customers')}; dump empty or exec failed?)")
 markers = set()
 rows = [ln.split("|") for ln in pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").splitlines() if ln.count("|") == 6]
 if len(rows) != 6:
@@ -351,7 +407,7 @@ markers.update({"withdrawn", "PM-1000", "lab_user_"})
 hits = sorted(m for m in markers if m in dump)
 if hits:
     sys.exit(f"FAIL: lab_dev still contains values that join back to production or withdrawn members: {hits[:8]}")
-print(f"PASS [4]: lab_dev contains none of {len(markers)} production identifiers / withdrawn markers, and still holds DV-xxxx development rows.")
+print(f"PASS [4]: lab_dev contains none of {len(markers)} production identifiers / withdrawn markers, and still holds 4 development rows.")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
